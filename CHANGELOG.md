@@ -1,17 +1,25 @@
-## 0.3.1 - 2026-09-30
+## 0.4.0 - 2026-12-04
 
-- Added `consequential` and `debugging` annotations, preserving explicit false
-  values and omitting null hints.
-- Added typed ModelContext lifecycle events through `WebMcp.lifecycleEvents`
-  and separate feature detection with `WebMcp.isLifecycleEventsSupported`.
-  Native listeners follow stream subscription lifetimes.
-- Added browser regressions for annotations, event ownership and subscription
-  cleanup, and independent registration/execution cancellation.
-- Verified native activation/cancellation in Chrome for Testing 157.0.8079.0.
-  CI requires these events and checks real HTTP Permissions Policy enforcement
-  in documents and same-origin descendants.
-- Updated guidance for the 29 September 2026 draft: tool replacement, document
-  naming, UI state, sensitive inputs, and deployment headers.
+- Aligned browser bindings and documentation with the WebMCP Draft Community
+  Group Report dated 3 December 2026.
+- Added `consequential` and `debugging` annotations (`WebMcpAnnotations`),
+  preserving explicit false values and omitting null hints.
+- Added optional `outputSchema` support on `WebMcpTool` and `WebMcpTypedTool`,
+  omitting unset optional dictionary members per WebIDL rules.
+- Added typed ModelContext lifecycle events (`WebMcp.lifecycleEvents` /
+  `WebMcp.isLifecycleEventsSupported`) and tool registry change notifications
+  (`WebMcp.toolChanges` / `WebMcp.isToolChangeSupported`).
+- Added `WebMcp.waitForToolsUntil` (`WebMcp.isWaitForToolsSupported`) and
+  automatic readiness signaling in `WebMcpToolScope(waitForTools: true)`.
+- Added the normative in-page consumer API: `WebMcp.isConsumerSupported`,
+  `WebMcp.getTools({fromOrigins})`, `WebMcp.executeTool`,
+  `WebMcp.startToolExecution`, `WebMcpDiscoveredTool`, and
+  `WebMcpExecutionAttempt` (including a compatibility shim between the
+  specification's `Tool.source` and Chrome's `Tool.window`).
+- Verified native lifecycle events, consumer API, and HTTP
+  `Permissions-Policy: tools=()` enforcement in real Chrome builds.
+- Replaced the example app with a zero-dependency pure-`widgets.dart`
+  interactive WebMCP Studio and inspector.
 
 ## 0.3.0 - 2026-09-04
 

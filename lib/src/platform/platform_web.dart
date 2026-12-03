@@ -6,7 +6,10 @@ import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
+import '../webmcp_annotations.dart';
+import '../webmcp_discovered_tool.dart';
 import '../webmcp_exception.dart';
+import '../webmcp_execution_attempt.dart';
 import '../webmcp_lifecycle_event.dart';
 import '../webmcp_logging.dart';
 import '../webmcp_registration.dart';
@@ -19,18 +22,29 @@ import 'platform.dart';
 /// Creates the browser platform adapter.
 WebMcpPlatform createWebMcpPlatform() => const _BrowserWebMcpPlatform();
 
+final Expando<JSObject> _discoveredHandles =
+    Expando<JSObject>('WebMcpDiscoveredTool');
+
 final class _BrowserWebMcpPlatform implements WebMcpPlatform {
   const _BrowserWebMcpPlatform();
 
   _ModelContext? get _modelContext => _document.modelContext;
 
-  bool _supportsLifecycleEvents(_ModelContext? context) =>
-      support.isSupported &&
+  bool _hasEventTarget(_ModelContext? context) =>
       context != null &&
-      context.hasProperty('ontoolactivated'.toJS).toDart &&
-      context.hasProperty('ontoolcancel'.toJS).toDart &&
       context.getProperty<JSAny?>('addEventListener'.toJS).isA<JSFunction>() &&
       context.getProperty<JSAny?>('removeEventListener'.toJS).isA<JSFunction>();
+
+  bool _supportsLifecycleEvents(_ModelContext? context) =>
+      support.isSupported &&
+      _hasEventTarget(context) &&
+      context!.hasProperty('ontoolactivated'.toJS).toDart &&
+      context.hasProperty('ontoolcancel'.toJS).toDart;
+
+  bool _supportsToolChange(_ModelContext? context) =>
+      support.isSupported &&
+      _hasEventTarget(context) &&
+      context!.hasProperty('ontoolchange'.toJS).toDart;
 
   @override
   bool get isLifecycleEventsSupported =>
@@ -68,6 +82,69 @@ final class _BrowserWebMcpPlatform implements WebMcpPlatform {
   }
 
   @override
+  bool get isToolChangeSupported => _supportsToolChange(_modelContext);
+
+  @override
+  Stream<void> get toolChanges {
+    final context = _modelContext;
+    if (!_supportsToolChange(context)) return const Stream.empty();
+    final modelContext = context!;
+    late final StreamController<void> controller;
+    final onChange = ((JSObject _) {
+      controller.add(null);
+    }).toJS;
+    controller = StreamController<void>.broadcast(
+      onListen: () {
+        modelContext.addEventListener('toolchange', onChange);
+      },
+      onCancel: () {
+        modelContext.removeEventListener('toolchange', onChange);
+      },
+    );
+    return controller.stream;
+  }
+
+  @override
+  bool get isWaitForToolsSupported {
+    final context = _modelContext;
+    return support.isSupported &&
+        context != null &&
+        context.getProperty<JSAny?>('waitForToolsUntil'.toJS).isA<JSFunction>();
+  }
+
+  @override
+  void waitForToolsUntil(Future<Object?> future) {
+    final context = _modelContext;
+    if (!isWaitForToolsSupported || context == null) return;
+    final settled = future
+        .then<JSAny?>(
+          (_) => null,
+          onError: (Object _, StackTrace __) => null,
+        )
+        .toJS;
+    try {
+      context.callMethodVarArgs<JSAny?>(
+        'waitForToolsUntil'.toJS,
+        [settled],
+      );
+    } catch (error) {
+      throw WebMcpException(
+        'Could not defer WebMCP tool readiness.',
+        error,
+      );
+    }
+  }
+
+  @override
+  bool get isConsumerSupported {
+    final context = _modelContext;
+    return support.isSupported &&
+        context != null &&
+        context.getProperty<JSAny?>('getTools'.toJS).isA<JSFunction>() &&
+        context.getProperty<JSAny?>('executeTool'.toJS).isA<JSFunction>();
+  }
+
+  @override
   WebMcpSupport get support {
     if (!_isSecureContext) {
       return const WebMcpSupport(
@@ -85,6 +162,166 @@ final class _BrowserWebMcpPlatform implements WebMcpPlatform {
       WebMcpSupportStatus.supported,
       'WebMCP is available.',
     );
+  }
+
+  @override
+  Future<List<WebMcpDiscoveredTool>> getTools({
+    required List<String> fromOrigins,
+  }) async {
+    final modelContext = _modelContext;
+    if (modelContext == null) {
+      throw const WebMcpException(
+        'This browser does not expose document.modelContext.',
+      );
+    }
+    if (!isConsumerSupported) {
+      throw const WebMcpException(
+        'This browser does not expose document.modelContext.getTools().',
+      );
+    }
+
+    try {
+      final promise = fromOrigins.isEmpty
+          ? modelContext.callMethod<JSPromise<JSArray<JSObject>>>(
+              'getTools'.toJS,
+            )
+          : modelContext.callMethod<JSPromise<JSArray<JSObject>>>(
+              'getTools'.toJS,
+              <String, Object?>{'fromOrigins': fromOrigins}.jsify() as JSObject,
+            );
+      final rawTools = (await promise.toDart).toDart;
+      final discovered = <WebMcpDiscoveredTool>[];
+      for (final item in rawTools) {
+        final name = item.getProperty<JSString?>('name'.toJS)?.toDart ?? '';
+        final title = item.getProperty<JSString?>('title'.toJS)?.toDart ?? '';
+        final description =
+            item.getProperty<JSString?>('description'.toJS)?.toDart ?? '';
+        final origin = item.getProperty<JSString?>('origin'.toJS)?.toDart ?? '';
+        final inputSchema = _optionalStringKeyedMap(
+          item.getProperty<JSAny?>('inputSchema'.toJS)?.dartify(),
+        );
+        final outputSchema = item.hasProperty('outputSchema'.toJS).toDart
+            ? _optionalStringKeyedMap(
+                item.getProperty<JSAny?>('outputSchema'.toJS)?.dartify(),
+              )
+            : null;
+        // 3 Dec 2026 spec defines `tool.source`; Chrome 158 still exposes
+        // `tool.window`.
+        final bool hasActiveSource;
+        if (item.hasProperty('source'.toJS).toDart) {
+          hasActiveSource =
+              !item.getProperty<JSAny?>('source'.toJS).isUndefinedOrNull;
+        } else if (item.hasProperty('window'.toJS).toDart) {
+          hasActiveSource =
+              !item.getProperty<JSAny?>('window'.toJS).isUndefinedOrNull;
+        } else {
+          hasActiveSource = false;
+        }
+        final annotations = _parseAnnotations(
+          item.getProperty<JSAny?>('annotations'.toJS),
+        );
+        final tool = WebMcpDiscoveredTool(
+          name: name,
+          title: title,
+          description: description,
+          inputSchema: inputSchema,
+          outputSchema: outputSchema,
+          origin: origin,
+          hasActiveSource: hasActiveSource,
+          annotations: annotations,
+        );
+        _discoveredHandles[tool] = item;
+        discovered.add(tool);
+      }
+      return List<WebMcpDiscoveredTool>.unmodifiable(discovered);
+    } catch (error) {
+      if (error is WebMcpException) rethrow;
+      throw WebMcpException('Could not read WebMCP tools.', error);
+    }
+  }
+
+  @override
+  WebMcpExecutionAttempt startToolExecution(
+    WebMcpDiscoveredTool tool, {
+    required Map<String, Object?> input,
+  }) {
+    final modelContext = _modelContext;
+    if (modelContext == null) {
+      return WebMcpExecutionAttempt(
+        result: Future<String>.error(
+          const WebMcpException(
+            'This browser does not expose document.modelContext.',
+          ),
+        ),
+        cancel: () {},
+      );
+    }
+    if (!isConsumerSupported) {
+      return WebMcpExecutionAttempt(
+        result: Future<String>.error(
+          const WebMcpException(
+            'This browser does not expose document.modelContext.executeTool().',
+          ),
+        ),
+        cancel: () {},
+      );
+    }
+    final jsTool = _discoveredHandles[tool];
+    if (jsTool == null) {
+      return WebMcpExecutionAttempt(
+        result: Future<String>.error(
+          WebMcpException(
+            'Tool `${tool.name}` was not obtained from WebMcp.getTools().',
+          ),
+        ),
+        cancel: () {},
+      );
+    }
+
+    final controller = _AbortController();
+    return WebMcpExecutionAttempt(
+      result: _executeDiscoveredTool(
+        modelContext,
+        tool.name,
+        jsTool,
+        input,
+        controller,
+      ),
+      cancel: () => controller.abort(),
+    );
+  }
+
+  Future<String> _executeDiscoveredTool(
+    _ModelContext modelContext,
+    String toolName,
+    JSObject jsTool,
+    Map<String, Object?> input,
+    _AbortController controller,
+  ) async {
+    final jsInput = input.jsify() as JSObject;
+    final jsOptions = _ExecuteToolOptions(signal: controller.signal);
+
+    try {
+      final raw = await modelContext.callMethodVarArgs<JSPromise<JSAny?>>(
+        'executeTool'.toJS,
+        [jsTool, jsInput, jsOptions],
+      ).toDart;
+      if (controller.signal.aborted) {
+        throw WebMcpException('Execution of tool `$toolName` was cancelled.');
+      }
+      if (raw == null || raw.isUndefinedOrNull) return 'null';
+      if (raw.isA<JSString>()) return (raw as JSString).toDart;
+      return jsonEncode(raw.dartify());
+    } catch (error) {
+      if (error is WebMcpException) rethrow;
+      if (controller.signal.aborted) {
+        throw WebMcpException(
+          'Execution of tool `$toolName` was cancelled.',
+          error,
+        );
+      }
+      throw WebMcpException('Could not execute tool `$toolName`.', error);
+    }
   }
 
   @override
@@ -127,15 +364,30 @@ final class _BrowserWebMcpPlatform implements WebMcpPlatform {
         }
       }
     }
-    final jsTool = _ModelContextTool(
-      name: tool.name,
-      title: tool.title,
-      description: tool.description,
-      inputSchema: tool.inputSchema.jsify() as JSObject,
-      annotations: jsAnnotations,
-      execute: ((JSObject input, [_ExecuteOptions? options]) =>
-          _execute(tool, input, options).toJS).toJS,
-    );
+
+    // Omit unset optional dictionary keys instead of passing JS null so WebIDL
+    // object/USVString members validate cleanly per the 3 Dec 2026 spec.
+    final jsTool = JSObject()
+      ..setProperty('name'.toJS, tool.name.toJS)
+      ..setProperty('description'.toJS, tool.description.toJS)
+      ..setProperty('inputSchema'.toJS, tool.inputSchema.jsify() as JSObject)
+      ..setProperty(
+        'execute'.toJS,
+        ((JSObject input, [_ExecuteOptions? options]) =>
+            _execute(tool, input, options).toJS).toJS,
+      );
+    final title = tool.title;
+    if (title != null) {
+      jsTool.setProperty('title'.toJS, title.toJS);
+    }
+    final outputSchema = tool.outputSchema;
+    if (outputSchema != null) {
+      jsTool.setProperty('outputSchema'.toJS, outputSchema.jsify() as JSObject);
+    }
+    if (jsAnnotations != null) {
+      jsTool.setProperty('annotations'.toJS, jsAnnotations);
+    }
+
     final options = _RegisterOptions(
       signal: controller.signal,
       exposedTo: exposedTo.map((origin) => origin.toJS).toList().toJS,
@@ -229,6 +481,32 @@ Map<String, Object?> _stringKeyedMap(Object? value) {
   return value.map((key, value) => MapEntry(key.toString(), value));
 }
 
+Map<String, Object?>? _optionalStringKeyedMap(Object? value) {
+  if (value is! Map) return null;
+  return value.map((key, value) => MapEntry(key.toString(), value));
+}
+
+WebMcpAnnotations? _parseAnnotations(JSAny? raw) {
+  if (raw == null || raw.isUndefinedOrNull || !raw.isA<JSObject>()) {
+    return null;
+  }
+  final obj = raw as JSObject;
+  bool? readBool(String key) {
+    final value = obj.getProperty<JSAny?>(key.toJS);
+    if (value != null && value.isA<JSBoolean>()) {
+      return (value as JSBoolean).toDart;
+    }
+    return null;
+  }
+
+  return WebMcpAnnotations(
+    readOnly: readBool('readOnlyHint'),
+    untrustedContent: readBool('untrustedContentHint'),
+    consequential: readBool('consequentialHint'),
+    debugging: readBool('debugging'),
+  );
+}
+
 @JS('document')
 external _Document get _document;
 
@@ -243,7 +521,7 @@ extension type _ModelContext._(JSObject _) implements JSObject {
   external void addEventListener(String type, JSFunction listener);
   external void removeEventListener(String type, JSFunction listener);
   external JSAny? registerTool(
-    _ModelContextTool tool, [
+    JSObject tool, [
     _RegisterOptions options,
   ]);
 }
@@ -254,23 +532,18 @@ extension type _ToolEvent._(JSObject _) implements JSObject {
 
 @JS()
 @anonymous
-extension type _ModelContextTool._(JSObject _) implements JSObject {
-  external factory _ModelContextTool({
-    required String name,
-    String? title,
-    required String description,
-    required JSObject inputSchema,
-    required JSFunction execute,
-    JSObject? annotations,
+extension type _RegisterOptions._(JSObject _) implements JSObject {
+  external factory _RegisterOptions({
+    required _AbortSignal signal,
+    required JSArray<JSString> exposedTo,
   });
 }
 
 @JS()
 @anonymous
-extension type _RegisterOptions._(JSObject _) implements JSObject {
-  external factory _RegisterOptions({
+extension type _ExecuteToolOptions._(JSObject _) implements JSObject {
+  external factory _ExecuteToolOptions({
     required _AbortSignal signal,
-    required JSArray<JSString> exposedTo,
   });
 }
 

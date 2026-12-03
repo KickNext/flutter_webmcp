@@ -43,6 +43,7 @@ class WebMcpTool {
       'type': 'object',
       'properties': <String, Object?>{},
     },
+    this.outputSchema,
     this.annotations,
   });
 
@@ -57,6 +58,10 @@ class WebMcpTool {
 
   /// JSON Schema describing the arguments accepted by [execute].
   final Map<String, Object?> inputSchema;
+
+  /// Optional JSON Schema describing the structured output returned by
+  /// [execute].
+  final Map<String, Object?>? outputSchema;
 
   /// Optional hints that help an agent handle the tool safely.
   final WebMcpAnnotations? annotations;
@@ -75,6 +80,7 @@ final class WebMcpTypedTool<T> extends WebMcpTool {
     required WebMcpTypedToolHandler<T> execute,
     super.title,
     super.inputSchema,
+    super.outputSchema,
     super.annotations,
   }) : super(
           execute: (input, context) => execute(decodeInput(input), context),

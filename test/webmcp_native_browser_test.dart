@@ -104,6 +104,60 @@ void main() {
     expect(order, ['rejected', 'cancel_event']);
     finish.complete();
   });
+
+  test('consumer API discovers, executes, cancels, and observes toolchange',
+      () async {
+    expect(WebMcp.isConsumerSupported, isTrue);
+    WebMcp.waitForToolsUntil(Future<void>.value());
+
+    const name = 'flutter_webmcp_consumer_e2e';
+    var changeCount = 0;
+    StreamSubscription<void>? changeSub;
+    if (WebMcp.isToolChangeSupported) {
+      changeSub = WebMcp.toolChanges.listen((_) => changeCount++);
+      addTearDown(changeSub.cancel);
+    }
+
+    final registration = await WebMcp.registerTool(
+      WebMcpTool(
+        name: name,
+        title: 'Consumer E2E',
+        description: 'Validates WebMcp.getTools and WebMcp.executeTool.',
+        outputSchema: const {
+          'type': 'object',
+          'properties': {
+            'echo': {'type': 'string'},
+          },
+        },
+        annotations: const WebMcpAnnotations(
+          readOnly: true,
+          consequential: false,
+          debugging: true,
+        ),
+        execute: (input, execution) => {'echo': input['value']},
+      ),
+    );
+    addTearDown(registration.unregister);
+
+    final tools = await WebMcp.getTools();
+    final discovered = tools.singleWhere((t) => t.name == name);
+    expect(discovered.title, 'Consumer E2E');
+    expect(discovered.hasActiveSource, isTrue);
+    expect(discovered.annotations?.readOnly, isTrue);
+    expect(discovered.annotations?.debugging, isTrue);
+
+    final raw = await WebMcp.executeTool(
+      discovered,
+      input: const {'value': 'webmcp-0.4.0'},
+    );
+    expect(raw, contains('webmcp-0.4.0'));
+
+    await registration.unregister();
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    if (WebMcp.isToolChangeSupported) {
+      expect(changeCount, greaterThanOrEqualTo(1));
+    }
+  });
 }
 
 @JS('document')

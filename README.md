@@ -22,22 +22,24 @@ Try the [live Flutter Web demo](https://kicknext.github.io/flutter_webmcp/).
 | Android, iOS, desktop, and Dart VM | Safe no-op detection; registration is unsupported |
 
 The browser bindings follow the WebMCP Draft Community Group Report dated
-29 September 2026, with browser regression tests for the interop contract.
-The package implements the current `document.modelContext.registerTool`
-shape, execution cancellation through `AbortSignal`, signal-based
-unregistration, all four tool annotations, ModelContext lifecycle events,
-and `exposedTo` origins. Because WebMCP is
-not yet a web standard, minor package releases may add compatibility shims for
-browser changes.
+3 December 2026, with browser regression tests for the interop contract.
+The package implements `document.modelContext.registerTool` (including
+`inputSchema` and `outputSchema`), `waitForToolsUntil`, execution cancellation
+through `AbortSignal`, signal-based unregistration, all four tool annotations,
+ModelContext lifecycle and `toolchange` events, `exposedTo` origins, and the
+in-page consumer API (`getTools` and `executeTool`). Because WebMCP is not yet
+a web standard, minor package releases may add compatibility shims for browser
+changes.
 
 Some experimental Chromium builds return `undefined` from `registerTool`
-instead of the draft's `Promise<void>`. Both forms are supported.
+instead of the draft's `Promise<void>`, or expose `Tool.window` instead of
+`Tool.source`. Both forms are supported.
 
 ## Install
 
 ```yaml
 dependencies:
-  flutter_webmcp: ^0.3.1
+  flutter_webmcp: ^0.4.0
 ```
 
 For a local checkout:
@@ -178,8 +180,66 @@ attempted because current browsers do not expose a reliable read-only policy
 signal for WebMCP.
 
 Detection reports API availability, not guaranteed permission to register.
-An origin-keyed agent cluster is also required; registration failures preserve
-the browser error as `WebMcpException.cause`. See Browser setup below.
+Registration failures preserve the browser error as `WebMcpException.cause`.
+See Browser setup below.
+
+## Output schema
+
+Tools that return structured data can declare an optional JSON Schema via
+`outputSchema` on `WebMcpTool` or `WebMcpTypedTool`:
+
+```dart
+final tool = WebMcpTool(
+  name: 'tasks_summary',
+  description: 'Returns open and completed task counts.',
+  outputSchema: const {
+    'type': 'object',
+    'properties': {
+      'open': {'type': 'integer'},
+      'done': {'type': 'integer'},
+    },
+    'required': ['open', 'done'],
+  },
+  execute: (input, context) => WebMcpResult.structured({'open': 2, 'done': 1}),
+);
+```
+
+## Tool change and readiness
+
+Subscribe to `WebMcp.toolChanges` (`ontoolchange`) to react when tools exposed
+to the current document are registered or unregistered, and call
+`WebMcp.waitForToolsUntil` while asynchronous setup is registering initial
+tools (which `WebMcpToolScope` also signals automatically by default):
+
+```dart
+if (WebMcp.isToolChangeSupported) {
+  final sub = WebMcp.toolChanges.listen((_) async {
+    final tools = await WebMcp.getTools();
+    debugPrint('Active tools: ${tools.length}');
+  });
+}
+
+WebMcp.waitForToolsUntil(initialRegistrationsFuture);
+```
+
+## In-page consumer API
+
+Pages or embedded agents that discover and invoke WebMCP tools can use the
+normative `getTools` and `executeTool` bindings directly:
+
+```dart
+if (WebMcp.isConsumerSupported) {
+  final tools = await WebMcp.getTools();
+  final addTask = tools.firstWhere((t) => t.name == 'tasks_add_task');
+
+  final attempt = WebMcp.startToolExecution(
+    addTask,
+    input: const {'title': 'Ship 0.4.0'},
+  );
+  // Cancel via AbortSignal if needed: await attempt.cancel();
+  final rawJson = await attempt.result;
+}
+```
 
 ## Annotations
 
@@ -289,13 +349,9 @@ and exposure configuration did not change stay registered.
 
 ## Browser setup
 
-WebMCP requires `document.modelContext`. It is available in ChatGPT's in-app
-browser. For local Chrome testing, enable
+WebMCP requires `document.modelContext` in a secure context (HTTPS or
+`localhost`). For local Chrome testing, enable
 `chrome://flags/#enable-webmcp-testing` and restart Chrome.
-
-The draft requires an origin-keyed agent cluster. Where the browser does not
-enable this by default, serve `Origin-Agent-Cluster: ?1` consistently across
-the origin. A cluster restriction can reject registration with `SecurityError`.
 
 For pages that should never expose WebMCP tools, serve this HTTP header:
 

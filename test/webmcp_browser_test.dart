@@ -469,6 +469,216 @@ void main() {
     expect(logEvent?.error.toString(), contains('private-token'));
     WebMcp.logger = null;
   });
+
+  test('serializes outputSchema when set and omits optional fields when null',
+      () async {
+    final seenTools = <JSObject>[];
+    _document.setProperty(
+      'modelContext'.toJS,
+      _FakeModelContext(
+        registerTool: ((JSObject tool, JSObject options) {
+          seenTools.add(tool);
+        }).toJS,
+      ),
+    );
+
+    final withOutput = await WebMcp.registerTool(
+      WebMcpTool(
+        name: 'with_output',
+        title: 'With output',
+        description: 'Has outputSchema.',
+        outputSchema: const {
+          'type': 'object',
+          'properties': {
+            'ok': {'type': 'boolean'},
+          },
+        },
+        execute: (input, context) => const {'ok': true},
+      ),
+    );
+    final minimal = await WebMcp.registerTool(
+      WebMcpTool(
+        name: 'minimal',
+        description: 'Omits optional members.',
+        execute: (input, context) => null,
+      ),
+    );
+
+    final first = seenTools[0];
+    expect(first.hasProperty('outputSchema'.toJS).toDart, isTrue);
+    final outSchema =
+        first.getProperty<JSObject>('outputSchema'.toJS).dartify()! as Map;
+    expect(outSchema['type'], 'object');
+
+    final second = seenTools[1];
+    expect(second.hasProperty('title'.toJS).toDart, isFalse);
+    expect(second.hasProperty('outputSchema'.toJS).toDart, isFalse);
+    expect(second.hasProperty('annotations'.toJS).toDart, isFalse);
+
+    await withOutput.unregister();
+    await minimal.unregister();
+  });
+
+  test('streams toolchange events and detaches listener on last cancel',
+      () async {
+    final target = _TestEventTarget()..setProperty('ontoolchange'.toJS, null);
+    _document.setProperty('modelContext'.toJS, target);
+    expect(WebMcp.isToolChangeSupported, isTrue);
+
+    var attached = 0;
+    var detached = 0;
+    final nativeAdd = target.getProperty<JSFunction>('addEventListener'.toJS);
+    final nativeRemove =
+        target.getProperty<JSFunction>('removeEventListener'.toJS);
+    target.setProperty(
+      'addEventListener'.toJS,
+      ((JSString type, JSFunction listener) {
+        attached++;
+        nativeAdd.callAsFunction(target, type, listener);
+      }).toJS,
+    );
+    target.setProperty(
+      'removeEventListener'.toJS,
+      ((JSString type, JSFunction listener) {
+        detached++;
+        nativeRemove.callAsFunction(target, type, listener);
+      }).toJS,
+    );
+
+    var changes = 0;
+    final stream = WebMcp.toolChanges;
+    expect(attached, 0);
+    final sub = stream.listen((_) => changes++);
+    expect(attached, 1);
+
+    target.dispatchEvent(_TestEvent('toolchange'));
+    await Future<void>.delayed(Duration.zero);
+    expect(changes, 1);
+
+    await sub.cancel();
+    expect(detached, 1);
+  });
+
+  test('waitForToolsUntil forwards settlement promise and wraps sync errors',
+      () async {
+    JSPromise<JSAny?>? received;
+    final fake = JSObject()
+      ..setProperty(
+        'waitForToolsUntil'.toJS,
+        ((JSPromise<JSAny?> promise) {
+          received = promise;
+        }).toJS,
+      );
+    _document.setProperty('modelContext'.toJS, fake);
+    expect(WebMcp.isWaitForToolsSupported, isTrue);
+
+    final completer = Completer<void>();
+    WebMcp.waitForToolsUntil(completer.future);
+    expect(received, isNotNull);
+    completer.completeError(StateError('ignored by readiness settlement'));
+    await received!.toDart;
+
+    // Missing method safely no-ops.
+    _document.setProperty('modelContext'.toJS, JSObject());
+    expect(WebMcp.isWaitForToolsSupported, isFalse);
+    expect(
+      () => WebMcp.waitForToolsUntil(Future<void>.value()),
+      returnsNormally,
+    );
+  });
+
+  test('getTools and startToolExecution shim source/window and support cancel',
+      () async {
+    JSObject? seenGetOptions;
+    JSObject? seenExecTool;
+    JSObject? seenExecInput;
+    JSObject? seenExecOptions;
+    final execCompleter = Completer<JSAny?>();
+
+    final fakeToolSource = JSObject()
+      ..setProperty('name'.toJS, 'spec_tool'.toJS)
+      ..setProperty('title'.toJS, 'Spec tool'.toJS)
+      ..setProperty(
+          'description'.toJS, 'Uses tool.source and outputSchema'.toJS)
+      ..setProperty('origin'.toJS, 'https://spec.example'.toJS)
+      ..setProperty('source'.toJS, JSObject())
+      ..setProperty('inputSchema'.toJS, {'type': 'object'}.jsify())
+      ..setProperty('outputSchema'.toJS, {'type': 'object'}.jsify())
+      ..setProperty(
+        'annotations'.toJS,
+        {'readOnlyHint': true, 'consequentialHint': false}.jsify(),
+      );
+    final fakeToolChrome = JSObject()
+      ..setProperty('name'.toJS, 'chrome_tool'.toJS)
+      ..setProperty('description'.toJS, 'Uses tool.window shim'.toJS)
+      ..setProperty('origin'.toJS, 'https://chrome.example'.toJS)
+      ..setProperty('window'.toJS, JSObject());
+
+    final fakeContext = JSObject()
+      ..setProperty(
+        'getTools'.toJS,
+        (([JSObject? options]) {
+          seenGetOptions = options;
+          return Future<JSArray<JSObject>>.value(
+            [fakeToolSource, fakeToolChrome].toJS,
+          ).toJS;
+        }).toJS,
+      )
+      ..setProperty(
+        'executeTool'.toJS,
+        ((JSObject tool, JSObject input, JSObject options) {
+          seenExecTool = tool;
+          seenExecInput = input;
+          seenExecOptions = options;
+          return execCompleter.future.toJS;
+        }).toJS,
+      );
+    _document.setProperty('modelContext'.toJS, fakeContext);
+
+    expect(WebMcp.isConsumerSupported, isTrue);
+    final tools = await WebMcp.getTools(fromOrigins: const ['https://a.test']);
+    expect(
+      seenGetOptions!
+          .getProperty<JSArray<JSString>>('fromOrigins'.toJS)
+          .toDart
+          .map((e) => e.toDart),
+      ['https://a.test'],
+    );
+    expect(tools.length, 2);
+    expect(tools[0].name, 'spec_tool');
+    expect(tools[0].outputSchema, {'type': 'object'});
+    expect(tools[0].hasActiveSource, isTrue);
+    expect(tools[0].annotations?.readOnly, isTrue);
+    expect(tools[1].name, 'chrome_tool');
+    expect(tools[1].outputSchema, isNull);
+    expect(tools[1].hasActiveSource, isTrue);
+
+    // Fabricated tool not from getTools() is rejected.
+    final fabricated = WebMcpDiscoveredTool(
+      name: 'fake',
+      description: 'Not discovered.',
+      origin: 'https://example.com',
+    );
+    await expectLater(
+      WebMcp.executeTool(fabricated),
+      throwsA(isA<WebMcpException>()),
+    );
+
+    // Start execution and cancel via AbortSignal.
+    final attempt = WebMcp.startToolExecution(
+      tools[0],
+      input: const {'count': 3},
+    );
+    expect(seenExecTool, isNotNull);
+    expect((seenExecInput!.dartify()! as Map)['count'], 3);
+    final signal = seenExecOptions!.getProperty<JSObject>('signal'.toJS);
+    expect(signal.getProperty<JSBoolean>('aborted'.toJS).toDart, isFalse);
+
+    await attempt.cancel();
+    expect(signal.getProperty<JSBoolean>('aborted'.toJS).toDart, isTrue);
+    execCompleter.complete('{"ok":true}'.toJS);
+    await expectLater(attempt.result, throwsA(isA<WebMcpException>()));
+  });
 }
 
 @JS('document')
