@@ -21,21 +21,25 @@ Try the [live Flutter Web demo](https://kicknext.github.io/flutter_webmcp/).
 | Flutter Web (WebAssembly) | Supported when the browser exposes WebMCP |
 | Android, iOS, desktop, and Dart VM | Safe no-op detection; registration is unsupported |
 
-The package is tested against the WebMCP Draft Community Group Report dated
-26 August 2026. It implements the current `document.modelContext.registerTool`
-shape, execution cancellation through `AbortSignal`, signal-based
-unregistration, tool annotations, and `exposedTo` origins. Because WebMCP is
-not yet a web standard, minor package releases may add compatibility shims for
-browser changes.
+The browser bindings follow the WebMCP Draft Community Group Report dated
+3 December 2026, with browser regression tests for the interop contract.
+The package implements `document.modelContext.registerTool` (including
+`inputSchema` and `outputSchema`), `waitForToolsUntil`, execution cancellation
+through `AbortSignal`, signal-based unregistration, all four tool annotations,
+ModelContext lifecycle and `toolchange` events, `exposedTo` origins, and the
+in-page consumer API (`getTools` and `executeTool`). Because WebMCP is not yet
+a web standard, minor package releases may add compatibility shims for browser
+changes.
 
 Some experimental Chromium builds return `undefined` from `registerTool`
-instead of the draft's `Promise<void>`. Both forms are supported.
+instead of the draft's `Promise<void>`, or expose `Tool.window` instead of
+`Tool.source`. Both forms are supported.
 
 ## Install
 
 ```yaml
 dependencies:
-  flutter_webmcp: ^0.3.0
+  flutter_webmcp: ^0.4.0
 ```
 
 For a local checkout:
@@ -54,12 +58,13 @@ mounted:
 ```dart
 class TasksPageState extends State<TasksPage> {
   late final WebMcpTool addTaskTool;
+  final tasks = <String>[];
 
   @override
   void initState() {
     super.initState();
     addTaskTool = WebMcpTypedTool<AddTaskInput>(
-      name: 'add_task',
+      name: 'tasks_add_task',
       title: 'Add task',
       description: 'Adds a task to the list currently open in the app.',
       inputSchema: const {
@@ -70,11 +75,16 @@ class TasksPageState extends State<TasksPage> {
         'required': ['title'],
       },
       decodeInput: AddTaskInput.fromJson,
-      execute: (input, context) async {
-        final task = await taskRepository.add(input.title);
-        return WebMcpResult.structured(
-          {'id': task.id, 'title': task.title},
-          text: 'Task "${task.title}" was added.',
+      execute: (input, context) {
+        if (!mounted || context.isCancelled) {
+          throw const WebMcpToolException(
+            code: 'page_unavailable',
+            message: 'The task list is no longer available.',
+          );
+        }
+        setState(() => tasks.add(input.title));
+        return WebMcpResult.text(
+          'Task "${input.title}" was added to the visible list.',
         );
       },
     );
@@ -84,7 +94,7 @@ class TasksPageState extends State<TasksPage> {
   Widget build(BuildContext context) {
     return WebMcpToolScope(
       tools: [addTaskTool],
-      child: const TasksView(),
+      child: TasksView(tasks: tasks),
     );
   }
 }
@@ -93,6 +103,25 @@ class TasksPageState extends State<TasksPage> {
 Keep tool instances stable, for example in `initState`, a ViewModel, or a
 dependency-injection container. Replacing a tool instance tells the scope to
 unregister the old configuration and register the new one.
+
+Keep the same instance when only backing state or handler behavior changes.
+Create a new instance when agent-facing metadata such as `name`, `description`,
+or `inputSchema` changes. Do not mutate an already registered schema map.
+Handlers must validate current input, authorization, and preconditions at
+execution time; state may have changed since an agent discovered the tool.
+
+Names must be unique across the document, including nested or kept-alive
+scopes. Prefer feature-specific names such as `tasks_add_task` or
+`checkout_add_item`. A scope checks duplicates within its own list; the
+browser registry rejects collisions across scopes.
+
+## WebMCP and remote MCP
+
+Use WebMCP for actions tied to the current page, route, UI, or session: the
+visible task list, current selection, unsaved document, or open checkout.
+Handlers should use the same application state and actions as the visible UI.
+Browser-independent capabilities can be exposed through remote MCP. Simply
+mirroring server tools into a page can leave the UI out of sync with results.
 
 ## Typed input
 
@@ -150,6 +179,110 @@ browser APIs. Permission-policy errors are reported when registration is
 attempted because current browsers do not expose a reliable read-only policy
 signal for WebMCP.
 
+Detection reports API availability, not guaranteed permission to register.
+Registration failures preserve the browser error as `WebMcpException.cause`.
+See Browser setup below.
+
+## Output schema
+
+Tools that return structured data can declare an optional JSON Schema via
+`outputSchema` on `WebMcpTool` or `WebMcpTypedTool`:
+
+```dart
+final tool = WebMcpTool(
+  name: 'tasks_summary',
+  description: 'Returns open and completed task counts.',
+  outputSchema: const {
+    'type': 'object',
+    'properties': {
+      'open': {'type': 'integer'},
+      'done': {'type': 'integer'},
+    },
+    'required': ['open', 'done'],
+  },
+  execute: (input, context) => WebMcpResult.structured({'open': 2, 'done': 1}),
+);
+```
+
+## Tool change and readiness
+
+Subscribe to `WebMcp.toolChanges` (`ontoolchange`) to react when tools exposed
+to the current document are registered or unregistered, and call
+`WebMcp.waitForToolsUntil` while asynchronous setup is registering initial
+tools (which `WebMcpToolScope` also signals automatically by default):
+
+```dart
+if (WebMcp.isToolChangeSupported) {
+  final sub = WebMcp.toolChanges.listen((_) async {
+    final tools = await WebMcp.getTools();
+    debugPrint('Active tools: ${tools.length}');
+  });
+}
+
+WebMcp.waitForToolsUntil(initialRegistrationsFuture);
+```
+
+## In-page consumer API
+
+Pages or embedded agents that discover and invoke WebMCP tools can use the
+normative `getTools` and `executeTool` bindings directly:
+
+```dart
+if (WebMcp.isConsumerSupported) {
+  final tools = await WebMcp.getTools();
+  final addTask = tools.firstWhere((t) => t.name == 'tasks_add_task');
+
+  final attempt = WebMcp.startToolExecution(
+    addTask,
+    input: const {'title': 'Ship 0.4.0'},
+  );
+  // Cancel via AbortSignal if needed: await attempt.cancel();
+  final rawJson = await attempt.result;
+}
+```
+
+## Annotations
+
+```dart
+annotations: const WebMcpAnnotations(
+  readOnly: false,
+  untrustedContent: false,
+  consequential: true,
+  debugging: false,
+),
+```
+
+`consequential` maps to `consequentialHint`: use it for purchases, payments,
+bookings, deletion, or other significant effects. `debugging` identifies tools
+for testing, inspectors, or devtools. `readOnly` and `untrustedContent` map to
+`readOnlyHint` and `untrustedContentHint`. Null hints are omitted; explicit
+`false` is preserved. These hints do not enforce permissions or confirmation.
+
+## Lifecycle events
+
+```dart
+if (WebMcp.isLifecycleEventsSupported) {
+  final subscription = WebMcp.lifecycleEvents.listen((event) {
+    debugPrint('${event.toolName}: ${event.type.name}');
+  });
+  // When the owner ends:
+  await subscription.cancel();
+}
+```
+
+The typed stream listens to `toolactivated` and `toolcancel` on
+`document.modelContext`. Each access creates a broadcast stream; native
+listeners attach on its first subscription and detach after its last one is
+cancelled. No events are buffered without subscribers. Older implementations
+can support tool registration without these events; unsupported runtimes
+return an empty stream.
+
+Events belong to the tool owner's document, including when another frame
+invokes the tool. They do not bubble to `window`. Caller cancellation may
+reject `executeTool()` before `toolcancel` arrives asynchronously. Events
+contain only a tool name, with no invocation ID: use `context.isCancelled`
+inside each handler to distinguish concurrent calls of the same tool.
+
 ## Logging
 
 ```dart
@@ -172,6 +305,10 @@ WebMCP tools run with the same authority as your application code. Validate
 input in `decodeInput`, enforce authorization inside the handler, and require
 normal user confirmation for destructive or sensitive operations. Annotations
 are agent hints, not security boundaries.
+
+Keep passwords, OTPs, PINs, card security codes, authentication secrets, and
+sensitive identifiers out of model-visible schemas and results. Collect them
+through normal user-mediated UI when necessary.
 
 Only use `exposedTo` with origins you trust. See [`SECURITY.md`](SECURITY.md)
 for reporting and deployment guidance.
@@ -201,15 +338,30 @@ await attempt.cancel();
 Call `cancel()` as soon as the owner ends, even if `ready` has not completed.
 Cancelling a pending attempt makes `ready` complete with a `WebMcpException`.
 
+`registration.unregister()`, `attempt.cancel()`, and scope disposal prevent
+new calls. They do not cancel handlers already executing. Registration and
+execution have separate signals. For widget-bound work, check `mounted` or an
+application lifetime guard before applying results, including after `await`.
+
 `WebMcpToolScope` uses this form internally. When a tool changes, its old
 attempt is aborted before the replacement starts; slots whose tool instance
 and exposure configuration did not change stay registered.
 
 ## Browser setup
 
-WebMCP requires `document.modelContext`. It is available in ChatGPT's in-app
-browser. For local Chrome testing, enable
+WebMCP requires `document.modelContext` in a secure context (HTTPS or
+`localhost`). For local Chrome testing, enable
 `chrome://flags/#enable-webmcp-testing` and restart Chrome.
+
+For pages that should never expose WebMCP tools, serve this HTTP header:
+
+```http
+Permissions-Policy: tools=()
+```
+
+It disables WebMCP for the document and all descendant frames before page
+scripts run. This deployment control supplements application authorization.
+A policy restriction can reject registration with `NotAllowedError`.
 
 - Flutter Web compiled to JavaScript or WebAssembly is supported when the
   browser implements WebMCP.

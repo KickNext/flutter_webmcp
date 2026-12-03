@@ -19,6 +19,74 @@ void main() {
 
   test('reports unsupported outside a browser', () {
     expect(WebMcp.isSupported, isFalse);
+    expect(WebMcp.isLifecycleEventsSupported, isFalse);
+    expect(WebMcp.isToolChangeSupported, isFalse);
+    expect(WebMcp.isWaitForToolsSupported, isFalse);
+    expect(WebMcp.isConsumerSupported, isFalse);
+  });
+
+  test('lifecycle and toolchange streams are empty outside a browser',
+      () async {
+    expect(await WebMcp.lifecycleEvents.toList(), isEmpty);
+    expect(await WebMcp.toolChanges.toList(), isEmpty);
+  });
+
+  test('waitForToolsUntil is a safe no-op outside a browser', () {
+    expect(
+        () => WebMcp.waitForToolsUntil(Future<void>.value()), returnsNormally);
+  });
+
+  test('rejects an invalid outputSchema before platform access', () {
+    expect(
+      () => WebMcp.registerTool(
+        WebMcpTool(
+          name: 'bad_output',
+          description: 'Invalid output schema.',
+          outputSchema: {'type': Object()},
+          execute: (input, context) => null,
+        ),
+      ),
+      throwsArgumentError,
+    );
+  });
+
+  test('rejects invalid fromOrigins before platform access', () {
+    expect(
+      () => WebMcp.getTools(fromOrigins: const ['not-an-origin']),
+      throwsArgumentError,
+    );
+    expect(() => WebMcp.getTools(), throwsUnsupportedError);
+  });
+
+  test('rejects non-JSON execution input before platform access', () {
+    final discovered = WebMcpDiscoveredTool(
+      name: 'demo',
+      description: 'Demo.',
+      origin: 'https://example.com',
+    );
+    expect(
+      () => WebMcp.startToolExecution(discovered, input: {'bad': Object()}),
+      throwsArgumentError,
+    );
+    expect(
+      () => WebMcp.executeTool(discovered),
+      throwsUnsupportedError,
+    );
+  });
+
+  test('execution attempt cancels once', () async {
+    var calls = 0;
+    final attempt = WebMcpExecutionAttempt(
+      result: Future<String>.value('{"ok":true}'),
+      cancel: () => calls++,
+    );
+
+    expect(await attempt.result, '{"ok":true}');
+    await attempt.cancel();
+    await attempt.cancel();
+
+    expect(calls, 1);
+    expect(attempt.isCancelled, isTrue);
   });
 
   test('rejects an invalid tool name before platform access', () {
