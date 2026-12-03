@@ -12,6 +12,9 @@ typedef WebMcpToolRegistrationStarter = WebMcpRegistrationAttempt Function(
 });
 
 /// Registers [tools] while [child] is mounted.
+///
+/// Disposal and replacement prevent new calls but do not cancel executing
+/// handlers. Guard widget-bound work with the application's own lifetime state.
 class WebMcpToolScope extends StatefulWidget {
   /// Creates a lifecycle scope for [tools].
   const WebMcpToolScope({
@@ -20,6 +23,7 @@ class WebMcpToolScope extends StatefulWidget {
     required this.child,
     this.enabled = true,
     this.exposedTo = const [],
+    this.waitForTools = true,
     this.onError,
     this.registrationStarter,
     this.supportCheck,
@@ -36,6 +40,10 @@ class WebMcpToolScope extends StatefulWidget {
 
   /// Secure origins allowed to discover these tools in the document tree.
   final List<String> exposedTo;
+
+  /// Whether newly started registrations should call
+  /// [WebMcp.waitForToolsUntil] when supported by the browser.
+  final bool waitForTools;
 
   /// Receives lifecycle registration errors.
   final void Function(Object error, StackTrace stackTrace)? onError;
@@ -110,11 +118,24 @@ class _WebMcpToolScopeState extends State<WebMcpToolScope> {
       }
     }
 
+    final pendingReady = <Future<void>>[];
     for (final entry in desired.entries) {
       if (_slots.containsKey(entry.key)) continue;
       final slot = _ToolSlot(entry.value);
       _slots[entry.key] = slot;
-      slot.start(_reportError);
+      final ready = slot.start(_reportError);
+      if (ready != null) pendingReady.add(ready);
+    }
+
+    if (widget.waitForTools &&
+        widget.registrationStarter == null &&
+        pendingReady.isNotEmpty &&
+        WebMcp.isWaitForToolsSupported) {
+      try {
+        WebMcp.waitForToolsUntil(Future.wait<void>(pendingReady));
+      } catch (error, stackTrace) {
+        _reportError(error, stackTrace);
+      }
     }
   }
 
@@ -197,7 +218,7 @@ final class _ToolSlot {
       configuration.starter == other.starter &&
       listEquals(configuration.exposedTo, other.exposedTo);
 
-  void start(void Function(Object, StackTrace) reportError) {
+  Future<void>? start(void Function(Object, StackTrace) reportError) {
     late final WebMcpRegistrationAttempt attempt;
     try {
       attempt = configuration.starter(
@@ -206,20 +227,20 @@ final class _ToolSlot {
       );
     } catch (error, stackTrace) {
       reportError(error, stackTrace);
-      return;
+      return null;
     }
 
     _attempt = attempt;
-    unawaited(
-      attempt.ready.then<void>(
-        (_) {},
-        onError: (Object error, StackTrace stackTrace) {
-          if (identical(_attempt, attempt) && !attempt.isCancelled) {
-            reportError(error, stackTrace);
-          }
-        },
-      ),
+    final settled = attempt.ready.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {
+        if (identical(_attempt, attempt) && !attempt.isCancelled) {
+          reportError(error, stackTrace);
+        }
+      },
     );
+    unawaited(settled);
+    return settled;
   }
 
   void cancel(void Function(Object, StackTrace) reportError) {
